@@ -2358,16 +2358,20 @@ fn run_session(config: SessionConfig, pcm_output_fd: RawFd) -> Result<(), String
                         return Ok(());
                     }
                 };
-                let readiness =
-                    wait_for_input_ready_with(&mut events, INPUT_STARTUP_TIMEOUT, |sdp, reply| {
+                let readiness = wait_for_input_ready_with(
+                    &mut events,
+                    INPUT_STARTUP_TIMEOUT,
+                    |sdp, reply, deadline| {
                         let id = publish_transcription_offer(&mut writer, sdp)?;
                         wait_for_transcription_answer(
                             &control_rx,
                             &id,
                             reply,
                             &mut pending_controls,
+                            deadline,
                         )
-                    });
+                    },
+                );
                 if let Err(message) = readiness {
                     runtime.cancel();
                     let write_result = write_protocol_fatal(
@@ -2863,9 +2867,14 @@ fn wait_for_transcription_answer(
     id: &str,
     reply: tokio::sync::mpsc::Sender<berd_call::protocol::TranscriptionReply>,
     pending_controls: &mut VecDeque<OrderedControl>,
+    deadline: Instant,
 ) -> Result<(), String> {
     loop {
-        match control_rx.recv_timeout(Duration::from_millis(100)) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || reply.is_closed() {
+            return Err("Transcription signaling timed out".into());
+        }
+        match control_rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
             Ok(OrderedControl {
                 input:
                     Input::Request(SessionRequest::TranscriptionAnswer {
@@ -2876,17 +2885,17 @@ fn wait_for_transcription_answer(
             }) if id == answer_id => {
                 return reply
                     .try_send(answer)
-                    .map_err(|_| "Transcription signaling was cancelled".into())
+                    .map_err(|_| "Transcription signaling was cancelled".into());
             }
             Ok(OrderedControl {
                 input: Input::Request(SessionRequest::Shutdown) | Input::Eof,
                 ..
             })
             | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("Transcription signaling was cancelled".into())
+                return Err("Transcription signaling was cancelled".into());
             }
             Err(mpsc::RecvTimeoutError::Timeout) if reply.is_closed() => {
-                return Err("Transcription signaling timed out".into())
+                return Err("Transcription signaling timed out".into());
             }
             Ok(control) => pending_controls.push_back(control),
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -2899,7 +2908,7 @@ fn wait_for_input_ready(
     events: &mut tokio::sync::mpsc::Receiver<VoiceInputEvent>,
     timeout: Duration,
 ) -> Result<(), String> {
-    wait_for_input_ready_with(events, timeout, |_, _| {
+    wait_for_input_ready_with(events, timeout, |_, _, _| {
         Err("unexpected transcription offer".into())
     })
 }
@@ -2910,6 +2919,7 @@ fn wait_for_input_ready_with(
     mut answer: impl FnMut(
         String,
         tokio::sync::mpsc::Sender<berd_call::protocol::TranscriptionReply>,
+        Instant,
     ) -> Result<(), String>,
 ) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2921,7 +2931,9 @@ fn wait_for_input_ready_with(
         match runtime.block_on(async { tokio::time::timeout_at(deadline, events.recv()).await }) {
             Ok(Some(VoiceInputEvent::Ready)) => return Ok(()),
             Ok(Some(VoiceInputEvent::Failed(message))) => return Err(message),
-            Ok(Some(VoiceInputEvent::TranscriptionOffer { sdp, reply })) => answer(sdp, reply)?,
+            Ok(Some(VoiceInputEvent::TranscriptionOffer { sdp, reply })) => {
+                answer(sdp, reply, deadline.into_std())?
+            }
             Ok(Some(_)) => return Err("voice input emitted data before readiness".into()),
             Ok(None) => return Err("voice input stopped before readiness".into()),
             Err(_) => return Err("voice input readiness timed out".into()),
@@ -7762,7 +7774,14 @@ mod tests {
                 .unwrap();
         }
         let mut deferred = VecDeque::new();
-        wait_for_transcription_answer(&control_rx, "offer", reply, &mut deferred).unwrap();
+        wait_for_transcription_answer(
+            &control_rx,
+            "offer",
+            reply,
+            &mut deferred,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
         assert!(
             matches!(replies.try_recv(), Ok(TranscriptionReply::Failed { message }) if message == "fixture")
         );
@@ -7783,6 +7802,31 @@ mod tests {
                 input: Input::Request(SessionRequest::ResetInput { id: 11 }),
             })
         ));
+    }
+
+    #[test]
+    fn transcription_signaling_leaves_queued_controls_when_the_worker_cancelled() {
+        let (control_tx, control_rx) = mpsc::channel();
+        let (reply, replies) = tokio::sync::mpsc::channel(1);
+        drop(replies);
+        control_tx
+            .send(OrderedControl {
+                after_pcm: 0,
+                input: Input::Request(SessionRequest::ResetInput { id: 11 }),
+            })
+            .unwrap();
+        drop(control_tx);
+        let mut deferred = VecDeque::new();
+        assert!(wait_for_transcription_answer(
+            &control_rx,
+            "offer",
+            reply,
+            &mut deferred,
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_err());
+        assert!(deferred.is_empty());
+        assert!(control_rx.try_recv().is_ok());
     }
 
     #[test]
