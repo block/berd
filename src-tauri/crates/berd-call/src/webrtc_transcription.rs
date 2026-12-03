@@ -42,6 +42,7 @@ impl WebRtcTranscription {
     pub(crate) async fn connect(
         exchange: impl AsyncFnOnce(String) -> Result<TranscriptionAnswer, String>,
     ) -> Result<Self, String> {
+        install_crypto_provider();
         let mut media = MediaEngine::default();
         media
             .register_default_codecs()
@@ -227,12 +228,19 @@ impl WebRtcTranscription {
     }
 }
 
+fn install_crypto_provider() {
+    // WebRTC's DTLS and the CLI's HTTPS stack enable different Rustls
+    // providers. Respect an existing choice, otherwise select the CLI's.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn audio_yields_a_delta_before_commit_and_a_final_after() {
+        install_crypto_provider();
         tokio::time::timeout(Duration::from_secs(15), async {
             let mut media = MediaEngine::default();
             media.register_default_codecs().unwrap();
