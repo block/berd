@@ -2094,7 +2094,7 @@ enum RealtimeConfig {
 }
 
 enum RealtimeConnection {
-    WebSocket(OpenAiRealtimeTranscriptionClient),
+    WebSocket(Box<OpenAiRealtimeTranscriptionClient>),
     WebRtc(Box<WebRtcTranscription>),
 }
 
@@ -2107,7 +2107,7 @@ impl RealtimeConnection {
             RealtimeConfig::WebSocket(config) => {
                 let mut client = OpenAiRealtimeTranscriptionClient::connect(config).await?;
                 client.configure().await?;
-                Ok(Self::WebSocket(client))
+                Ok(Self::WebSocket(Box::new(client)))
             }
             RealtimeConfig::WebRtc => {
                 let client = WebRtcTranscription::connect(
