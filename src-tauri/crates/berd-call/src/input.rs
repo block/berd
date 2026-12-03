@@ -2168,6 +2168,21 @@ impl RealtimeConnection {
     }
 }
 
+struct WorkerConnection<'a> {
+    client: RealtimeConnection,
+    runtime: &'a tokio::runtime::Runtime,
+}
+
+impl Drop for WorkerConnection<'_> {
+    fn drop(&mut self) {
+        let _ = block_on_openai_timeout(
+            self.runtime,
+            OPENAI_FINAL_WRITE_TIMEOUT,
+            self.client.close(),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn openai_worker(
     config: RealtimeConfig,
@@ -2200,7 +2215,7 @@ fn openai_worker(
         "connect to realtime transcription",
         Duration::from_secs(30),
     );
-    let mut client = match connection {
+    let client = match connection {
         Ok(Some(client)) => client,
         Ok(None) => return,
         Err(error) => {
@@ -2208,6 +2223,11 @@ fn openai_worker(
             return;
         }
     };
+    let mut connection = WorkerConnection {
+        client,
+        runtime: &runtime,
+    };
+    let client = &mut connection.client;
     let mut resampler = match Fft::<f32>::new(
         INPUT_SAMPLE_RATE,
         24_000,
@@ -2239,7 +2259,7 @@ fn openai_worker(
     let mut completed = HashMap::<String, String>::new();
     let mut pending = PendingRecognitions::new();
     let mut preview = RealtimePreview::default();
-    let live_deltas = matches!(&client, RealtimeConnection::WebRtc(_));
+    let live_deltas = matches!(client, RealtimeConnection::WebRtc(_));
     if events.blocking_send(VoiceInputEvent::Ready).is_err() {
         return;
     }
@@ -2537,7 +2557,6 @@ fn openai_worker(
         );
     }
     let _ = pending.reset(&events);
-    let _ = block_on_openai_timeout(&runtime, OPENAI_FINAL_WRITE_TIMEOUT, client.close());
 }
 
 #[cfg(test)]
