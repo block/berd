@@ -5,9 +5,28 @@ use crate::{
     ConversationStatus, StatusSoundSettings, TtsConfigurationSnapshot, TtsSettings,
 };
 
+/// An answer from the host that owns the transcription provider credentials.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TranscriptionAnswer {
+    pub sdp: String,
+    pub max_seconds: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TranscriptionReply {
+    Answered { answer: TranscriptionAnswer },
+    Failed { message: String },
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SessionRequest {
+    TranscriptionAnswer {
+        id: String,
+        reply: TranscriptionReply,
+    },
     Hello {
         id: u64,
         input_during_tts: InputDuringTtsPolicy,
@@ -157,6 +176,10 @@ pub enum InputDuringTtsOutcome {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionMessage {
+    TranscriptionOffer {
+        id: String,
+        sdp: String,
+    },
     Ready {
         id: u64,
         protocol: u32,

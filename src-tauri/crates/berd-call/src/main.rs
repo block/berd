@@ -163,6 +163,7 @@ enum SttBackendConfig {
     Macos,
     Parakeet { model_dir: PathBuf },
     OpenAi,
+    WebRtc,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -793,6 +794,15 @@ fn validate_session_arguments(arguments: &[String]) -> Result<(), String> {
     }
 }
 
+fn uses_webrtc_transcription(arguments: &[String]) -> bool {
+    arguments.get(1..).is_some_and(|arguments| {
+        arguments
+            .chunks_exact(2)
+            .rfind(|pair| pair[0] == "--stt-backend")
+            .is_some_and(|pair| pair[1] == "webrtc")
+    })
+}
+
 fn parse_start_args(args: &[String]) -> Result<StartOptions, ParseFailure> {
     let mut port = 5222_u16;
     let mut port_seen = false;
@@ -844,6 +854,10 @@ fn parse_start_args(args: &[String]) -> Result<StartOptions, ParseFailure> {
         }
     }
     validate_session_arguments(&session_arguments)?;
+    if uses_webrtc_transcription(&session_arguments) && transcript != TranscriptDestination::Stdout
+    {
+        return Err("WebRTC transcription requires --stream for signaling".into());
+    }
     if non_blocking && transcript == TranscriptDestination::None {
         return Err(
             "non-blocking speech requires --stream or --codex for interruption and failure events"
@@ -914,7 +928,8 @@ fn parse_saved_start_args_at(args: &[String], path: PathBuf) -> Result<StartOpti
             }
         }
     }
-    saved.arguments = saved_settings::persistable_arguments(&options.session_arguments[1..]);
+    saved.arguments =
+        saved_settings::persistable_call_arguments(&options.session_arguments, &saved.arguments);
     options.saved = Some((path, saved));
     Ok(options)
 }
@@ -2263,6 +2278,7 @@ fn run_session(config: SessionConfig, pcm_output_fd: RawFd) -> Result<(), String
                     return Ok(());
                 }
             }
+            Input::Request(SessionRequest::TranscriptionAnswer { .. }) => {}
             Input::Request(SessionRequest::Shutdown) => {
                 reject_tts_configuration_update(
                     &mut tts_update,
@@ -2342,7 +2358,37 @@ fn run_session(config: SessionConfig, pcm_output_fd: RawFd) -> Result<(), String
                         return Ok(());
                     }
                 };
-                let readiness = wait_for_input_ready(&mut events, INPUT_STARTUP_TIMEOUT);
+                let readiness =
+                    wait_for_input_ready_with(&mut events, INPUT_STARTUP_TIMEOUT, |sdp, reply| {
+                        let id = publish_transcription_offer(&mut writer, sdp)?;
+                        loop {
+                            match control_rx.recv_timeout(Duration::from_millis(100)) {
+                                Ok(OrderedControl {
+                                    input:
+                                        Input::Request(SessionRequest::TranscriptionAnswer {
+                                            id: answer_id,
+                                            reply: answer,
+                                        }),
+                                    ..
+                                }) if id == answer_id => {
+                                    return reply.try_send(answer).map_err(|_| {
+                                        "Transcription signaling was cancelled".into()
+                                    })
+                                }
+                                Ok(OrderedControl {
+                                    input: Input::Request(SessionRequest::Shutdown) | Input::Eof,
+                                    ..
+                                })
+                                | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                    return Err("Transcription signaling was cancelled".into())
+                                }
+                                Err(mpsc::RecvTimeoutError::Timeout) if reply.is_closed() => {
+                                    return Err("Transcription signaling timed out".into())
+                                }
+                                _ => {}
+                            }
+                        }
+                    });
                 if let Err(message) = readiness {
                     runtime.cancel();
                     let write_result = write_protocol_fatal(
@@ -2821,20 +2867,50 @@ fn write_audio_control_request(
     write_message(writer, &message)
 }
 
+fn publish_transcription_offer(writer: &mut impl Write, sdp: String) -> Result<String, String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    write_message(
+        writer,
+        &SessionMessage::TranscriptionOffer {
+            id: id.clone(),
+            sdp,
+        },
+    )?;
+    Ok(id)
+}
+
+#[cfg(test)]
 fn wait_for_input_ready(
     events: &mut tokio::sync::mpsc::Receiver<VoiceInputEvent>,
     timeout: Duration,
+) -> Result<(), String> {
+    wait_for_input_ready_with(events, timeout, |_, _| {
+        Err("unexpected transcription offer".into())
+    })
+}
+
+fn wait_for_input_ready_with(
+    events: &mut tokio::sync::mpsc::Receiver<VoiceInputEvent>,
+    timeout: Duration,
+    mut answer: impl FnMut(
+        String,
+        tokio::sync::mpsc::Sender<berd_call::protocol::TranscriptionReply>,
+    ) -> Result<(), String>,
 ) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .map_err(|error| format!("initialize voice input readiness wait: {error}"))?;
-    match runtime.block_on(async { tokio::time::timeout(timeout, events.recv()).await }) {
-        Ok(Some(VoiceInputEvent::Ready)) => Ok(()),
-        Ok(Some(VoiceInputEvent::Failed(message))) => Err(message),
-        Ok(Some(_)) => Err("voice input emitted data before readiness".into()),
-        Ok(None) => Err("voice input stopped before readiness".into()),
-        Err(_) => Err("voice input readiness timed out".into()),
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match runtime.block_on(async { tokio::time::timeout_at(deadline, events.recv()).await }) {
+            Ok(Some(VoiceInputEvent::Ready)) => return Ok(()),
+            Ok(Some(VoiceInputEvent::Failed(message))) => return Err(message),
+            Ok(Some(VoiceInputEvent::TranscriptionOffer { sdp, reply })) => answer(sdp, reply)?,
+            Ok(Some(_)) => return Err("voice input emitted data before readiness".into()),
+            Ok(None) => return Err("voice input stopped before readiness".into()),
+            Err(_) => return Err("voice input readiness timed out".into()),
+        }
     }
 }
 
@@ -3098,11 +3174,15 @@ fn build_stt_backend_config(
             }
             Ok(SttBackendConfig::Parakeet { model_dir })
         }
-        "openai" => {
+        "openai" | "webrtc" => {
             if stt_model_dir.is_some() {
                 return Err("--stt-model-dir is only valid with Parakeet STT".into());
             }
-            Ok(SttBackendConfig::OpenAi)
+            Ok(if stt_backend == "openai" {
+                SttBackendConfig::OpenAi
+            } else {
+                SttBackendConfig::WebRtc
+            })
         }
         value => Err(format!("unsupported STT backend: {value}")),
     }
@@ -3565,6 +3645,9 @@ fn stt_benchmark_target(config: &SttBackendConfig) -> Result<SttBenchmarkTarget,
                 Err("macOS speech recognition is only available on macOS".into())
             }
         }
+        SttBackendConfig::WebRtc => {
+            Err("WebRTC requires a signaling host and is not a benchmark backend".into())
+        }
         SttBackendConfig::OpenAi => {
             let (model, model_source) = if let Some(model) =
                 std::env::var("OPENAI_TRANSCRIPTION_MODEL")
@@ -3902,6 +3985,7 @@ fn create_input_runtime(
                 );
             }
         }
+        SttBackendConfig::WebRtc => VoiceInputEngineConfig::WebRtc,
         SttBackendConfig::OpenAi => {
             let api_key = berd_call::openai::openai_key("OPENAI_STT_API_KEY").ok_or_else(|| {
                 "OPENAI_STT_API_KEY or OPENAI_API_KEY is required for OpenAI STT".to_string()
@@ -4068,6 +4152,8 @@ fn public_stt_startup_error(config: &SttBackendConfig) -> String {
             "Parakeet speech recognition could not initialize; verify the selected model bundle"
                 .into()
         }
+        SttBackendConfig::WebRtc =>
+            "Could not connect to the WebRTC transcription provider.".into(),
         SttBackendConfig::OpenAi => {
             "OpenAI speech recognition could not initialize; verify OPENAI_STT_API_KEY or OPENAI_API_KEY and the selected transcription model"
                 .into()
@@ -4330,6 +4416,9 @@ fn handle_voice_input_event(
     writer: &mut impl Write,
 ) -> Result<(), String> {
     match event {
+        VoiceInputEvent::TranscriptionOffer { .. } => {
+            return Err("unexpected transcription offer".into())
+        }
         VoiceInputEvent::Ready => {
             return Err("voice input emitted a duplicate readiness event".into())
         }
@@ -4996,6 +5085,7 @@ fn validate_request(request: SessionRequest) -> Result<SessionRequest, String> {
         | SessionRequest::AudioDrained { .. }
         | SessionRequest::AudioFailed { .. }
         | SessionRequest::AudioCancelled { .. }
+        | SessionRequest::TranscriptionAnswer { .. }
         | SessionRequest::Shutdown => None,
     };
     if id == Some(0) {
@@ -8505,6 +8595,48 @@ mod tests {
             failure["message"],
             "playback worker disconnected during shutdown"
         );
+    }
+
+    #[test]
+    fn start_webrtc_requires_stream_and_keeps_the_saved_recognizer() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let mut saved = saved_settings::SavedSettings::default();
+        saved.arguments = [
+            "--stt-backend",
+            "parakeet",
+            "--stt-model-dir",
+            "/models/parakeet",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        saved_settings::save(&path, &saved).unwrap();
+        let mut args = [
+            "berd-call",
+            "start",
+            "--voice",
+            "Aaron",
+            "--language",
+            "en-US",
+            "--stt-backend",
+            "webrtc",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert!(parse_saved_start_args_at(&args, path.clone()).is_err());
+        args.push("--stream".into());
+        let options = parse_saved_start_args_at(&args, path).unwrap();
+        assert!(uses_webrtc_transcription(&options.session_arguments));
+        let saved = options.saved.unwrap().1;
+        assert!(saved.arguments.ends_with(
+            &[
+                "--stt-backend",
+                "parakeet",
+                "--stt-model-dir",
+                "/models/parakeet"
+            ]
+            .map(str::to_owned)
+        ));
     }
 
     #[test]

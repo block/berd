@@ -130,7 +130,7 @@ Usage:
 
 Each form also accepts:
     [--rate FLOAT]
-    [--stt-backend macos|parakeet|openai] [--stt-model-dir PATH] [--stt-hint PHRASE]...
+    [--stt-backend macos|parakeet|openai|webrtc] [--stt-model-dir PATH] [--stt-hint PHRASE]...
     [--stt-url WS_URL] [--tts-url HTTP_URL]
 
 The host owns microphone capture, audio playback, transcript delivery, and

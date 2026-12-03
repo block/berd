@@ -17,7 +17,8 @@ use serde_json::{json, Value};
 
 use berd_call::input::InputDuringTtsPolicy;
 use berd_call::protocol::{
-    NotAdmittedReason, OutputReadyOutcome, SessionMessage, SessionRequest, VoiceSessionSnapshot,
+    NotAdmittedReason, OutputReadyOutcome, SessionMessage, SessionRequest, TranscriptionReply,
+    VoiceSessionSnapshot,
 };
 use berd_call::PocketAudioPlayer;
 
@@ -45,6 +46,9 @@ pub(crate) fn run(options: StartOptions) -> Result<(), String> {
     let server = ControlServer::bind(options.port)?;
     let transcript = Arc::new(Transcript::for_options(&options)?);
     transcript.start()?;
+    let signaling = crate::uses_webrtc_transcription(&options.session_arguments)
+        .then(SignalingInput::start)
+        .transpose()?;
     let non_blocking = Arc::new(AtomicBool::new(options.non_blocking));
     let stop_requested = Arc::new(AtomicBool::new(false));
     if matches!(&*transcript, Transcript::Stdout) {
@@ -79,6 +83,7 @@ pub(crate) fn run(options: StartOptions) -> Result<(), String> {
             &non_blocking,
             &stop_requested,
             &status_sounds,
+            signaling.as_ref(),
         ) {
             Ok(None) => break Ok(()),
             // A stop recorded while the old session was shutting down wins
@@ -218,6 +223,7 @@ fn run_session(
     non_blocking: &Arc<AtomicBool>,
     stop_requested: &Arc<AtomicBool>,
     status_sounds: &Arc<Mutex<StatusSounds>>,
+    signaling: Option<&SignalingInput>,
 ) -> Result<Option<SessionStart>, String> {
     let SessionStart {
         saved,
@@ -239,6 +245,7 @@ fn run_session(
         stop_requested,
         status_sounds,
         saved,
+        signaling,
     );
     let StartedSession {
         mut child,
@@ -315,7 +322,8 @@ impl SessionActor {
         let arguments = restart.arguments;
         SessionStart {
             saved: self.saved.take().map(|(path, mut saved)| {
-                saved.arguments = saved_settings::persistable_arguments(&arguments[1..]);
+                saved.arguments =
+                    saved_settings::persistable_call_arguments(&arguments, &saved.arguments);
                 saved.tts = None;
                 (path, saved)
             }),
@@ -356,6 +364,7 @@ fn start_session(
     stop_requested: &Arc<AtomicBool>,
     status_sounds: &Arc<Mutex<StatusSounds>>,
     saved: Option<(std::path::PathBuf, crate::saved_settings::SavedSettings)>,
+    signaling: Option<&SignalingInput>,
 ) -> Result<StartedSession, String> {
     let mut child = SessionProcess::spawn(arguments.clone())?;
     let writer = Arc::new(Mutex::new(child.take_stdin()?));
@@ -378,7 +387,7 @@ fn start_session(
             status_sound_output_device: None,
         },
     )?;
-    let ready = receive_ready(&event_rx, stop_requested)?;
+    let ready = receive_ready(&event_rx, stop_requested, &writer, signaling)?;
     let running = Arc::new(AtomicBool::new(true));
     let (command_tx, command_rx) = mpsc::sync_channel(32);
     let mut actor = SessionActor::new(
@@ -700,6 +709,11 @@ impl HostControl for SessionControl {
 
     fn restart(&self, session_arguments: Vec<String>) -> Result<Value, String> {
         crate::validate_session_arguments(&session_arguments)?;
+        if crate::uses_webrtc_transcription(&session_arguments)
+            != crate::uses_webrtc_transcription(&self.session_arguments)
+        {
+            return Err("Switching WebRTC transcription requires a new call".into());
+        }
         let (response, result) = mpsc::sync_channel(1);
         self.commands
             .send(ControlCommand::Restart {
@@ -1445,6 +1459,9 @@ impl SessionActor {
                 self.finish_pending(&message);
                 return Err(message);
             }
+            SessionMessage::TranscriptionOffer { .. } => {
+                return Err("unexpected transcription offer".into())
+            }
             SessionMessage::Ready { .. } => {
                 return Err("voice session emitted ready more than once".into())
             }
@@ -1625,21 +1642,97 @@ struct PendingInputPoll {
     response: SyncSender<Result<Value, String>>,
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignalingReply {
+    id: String,
+    reply: TranscriptionReply,
+}
+
+struct SignalingInput(Receiver<Result<SignalingReply, String>>);
+
+impl SignalingInput {
+    fn start() -> Result<Self, String> {
+        let (tx, rx) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("berd-transcription-signaling".into())
+            .spawn(move || {
+                let mut stdin = std::io::stdin().lock();
+                loop {
+                    let mut line = Vec::new();
+                    let reply = match (&mut stdin).take(128 * 1024).read_until(b'\n', &mut line) {
+                        Ok(0) => break,
+                        Ok(_) if line.last() == Some(&b'\n') => serde_json::from_slice(&line)
+                            .map_err(|_| "Invalid transcription signaling reply".to_owned()),
+                        Ok(_) | Err(_) => Err("Invalid transcription signaling stream".into()),
+                    };
+                    let done = reply.is_err();
+                    if tx.send(reply).is_err() || done {
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| {
+                format!("Could not start the transcription signaling reader: {error}")
+            })?;
+        Ok(Self(rx))
+    }
+
+    fn exchange(
+        &self,
+        id: String,
+        sdp: String,
+        stopped: &AtomicBool,
+    ) -> Result<SessionRequest, String> {
+        print_flushed(&format!(
+            "0\ttranscription_offer\t{}",
+            json!({ "id": id, "sdp": sdp })
+        ))?;
+        let deadline = Instant::now() + Duration::from_secs(25);
+        while !stopped.load(Ordering::SeqCst) && Instant::now() < deadline {
+            match self.0.recv_timeout(Duration::from_millis(50)) {
+                Ok(Ok(answer)) if answer.id == id => {
+                    return Ok(SessionRequest::TranscriptionAnswer {
+                        id,
+                        reply: answer.reply,
+                    })
+                }
+                Ok(Ok(_)) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("Transcription signaling host disconnected".into())
+                }
+            }
+        }
+        Err("Transcription signaling was stopped or timed out".into())
+    }
+}
+
 fn receive_ready(
     events: &Receiver<SessionMessage>,
     stopped: &AtomicBool,
+    writer: &Arc<Mutex<ChildStdin>>,
+    signaling: Option<&SignalingInput>,
 ) -> Result<ReadyState, String> {
-    let event = crate::host_lifetime::receive_ready_event(events, stopped)?;
-    match event {
-        SessionMessage::Ready {
-            id: 1,
-            protocol: SESSION_PROTOCOL_VERSION,
-            session,
-        } => Ok(ReadyState {
-            session: Arc::new(Mutex::new(session)),
-        }),
-        SessionMessage::Fatal { message } => Err(message),
-        _ => Err("voice session returned an invalid ready handshake".into()),
+    loop {
+        match crate::host_lifetime::receive_ready_event(events, stopped)? {
+            SessionMessage::Ready {
+                id: 1,
+                protocol: SESSION_PROTOCOL_VERSION,
+                session,
+            } => {
+                return Ok(ReadyState {
+                    session: Arc::new(Mutex::new(session)),
+                })
+            }
+            SessionMessage::TranscriptionOffer { id, sdp } => {
+                let signaling = signaling.ok_or("WebRTC transcription has no signaling host")?;
+                let answer = signaling.exchange(id, sdp, stopped)?;
+                send_request(writer, &answer)?;
+            }
+            SessionMessage::Fatal { message } => return Err(message),
+            _ => return Err("voice session returned an invalid ready handshake".into()),
+        }
     }
 }
 
