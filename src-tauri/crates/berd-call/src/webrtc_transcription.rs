@@ -198,12 +198,20 @@ impl WebRtcTranscription {
             .map_err(|error| error.to_string())
     }
 
-    pub(crate) async fn clear(&mut self) -> Result<(), String> {
+    pub(crate) async fn clear(
+        &mut self,
+        mut discard_item: impl FnMut(String),
+    ) -> Result<(), String> {
         self.command("input_audio_buffer.clear").await?;
         loop {
             match self.next_event().await {
                 Ok(Event::Cleared) => return Ok(()),
-                Err(Error::TranscriptionFailed { .. }) | Ok(_) => {}
+                Ok(
+                    Event::Committed { item_id }
+                    | Event::Delta { item_id, .. }
+                    | Event::Completed { item_id, .. },
+                )
+                | Err(Error::TranscriptionFailed { item_id, .. }) => discard_item(item_id),
                 Err(error) => return Err(error.to_string()),
             }
         }
@@ -269,6 +277,11 @@ mod tests {
                         Box::pin(async move {
                             let value: serde_json::Value =
                                 serde_json::from_slice(&message.data).unwrap();
+                            if value["type"] == "input_audio_buffer.clear" {
+                                updates.send_text(r#"{"type":"input_audio_buffer.committed","item_id":"old"}"#.to_string()).await.unwrap();
+                                updates.send_text(r#"{"type":"input_audio_buffer.cleared"}"#.to_string()).await.unwrap();
+                                return;
+                            }
                             assert_eq!(value["type"], "input_audio_buffer.commit");
                             updates.send_text(r#"{"type":"input_audio_buffer.committed","item_id":"one"}"#.to_string()).await.unwrap();
                             updates.send_text(r#"{"type":"conversation.item.input_audio_transcription.completed","item_id":"one","transcript":"Hello there."}"#.to_string()).await.unwrap();
@@ -313,6 +326,10 @@ mod tests {
                 client.next_event().await.unwrap(),
                 Event::Completed { item_id: "one".into(), transcript: "Hello there.".into() },
             );
+            let mut discarded = Vec::new();
+            client.clear(|id| discarded.push(id)).await.unwrap();
+            assert_eq!(discarded, ["old"]);
+
             client.close().await;
             server.close().await.unwrap();
         })

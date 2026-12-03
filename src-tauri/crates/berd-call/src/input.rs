@@ -2038,38 +2038,44 @@ fn deliver_openai_turns(
 
 #[derive(Default)]
 struct RealtimePreview {
-    item: Option<(String, String)>,
+    items: VecDeque<(String, String)>,
     retired: VecDeque<String>,
 }
 
 impl RealtimePreview {
-    fn delta(&mut self, id: String, delta: &str, allow_new: bool) -> Option<(&str, &str)> {
-        if self.retired.contains(&id) {
-            return None;
+    fn record(&mut self, id: String, delta: &str) {
+        if self.retired.contains(&id) || delta.len() > 64 * 1024 {
+            return;
         }
-        if self.item.is_none() && allow_new {
-            self.item = Some((id.clone(), String::new()));
+        if let Some((_, text)) = self.items.iter_mut().find(|(item, _)| *item == id) {
+            if text.len() + delta.len() <= 64 * 1024 {
+                text.push_str(delta);
+            }
+        } else if self.items.len() < 16 {
+            self.items.push_back((id, delta.to_owned()));
         }
-        let (active, text) = self.item.as_mut()?;
-        if *active != id || text.len().saturating_add(delta.len()) > 64 * 1024 {
-            return None;
-        }
-        text.push_str(delta);
-        Some((active, text))
+    }
+
+    fn text(&self, item_id: Option<&str>) -> Option<(&str, &str)> {
+        let (id, text) = match item_id {
+            Some(id) => self.items.iter().find(|(item, _)| item == id),
+            None => self.items.front(),
+        }?;
+        Some((id, text))
     }
 
     fn retire(&mut self, id: String) {
-        if self.item.as_ref().is_some_and(|(active, _)| *active == id) {
-            self.item = None;
-        }
-        self.retired.push_back(id);
-        if self.retired.len() > 16 {
-            self.retired.pop_front();
+        self.items.retain(|(item, _)| *item != id);
+        if !self.retired.contains(&id) {
+            self.retired.push_back(id);
+            if self.retired.len() > 16 {
+                self.retired.pop_front();
+            }
         }
     }
 
     fn reset(&mut self) {
-        if let Some((id, _)) = self.item.take() {
+        while let Some((id, _)) = self.items.pop_front() {
             self.retire(id);
         }
     }
@@ -2134,10 +2140,10 @@ impl RealtimeConnection {
         }
     }
 
-    async fn clear(&mut self) -> Result<(), String> {
+    async fn clear(&mut self, discard_item: impl FnMut(String)) -> Result<(), String> {
         match self {
             Self::WebSocket(client) => client.clear().await,
-            Self::WebRtc(client) => client.clear().await,
+            Self::WebRtc(client) => client.clear(discard_item).await,
         }
     }
 
@@ -2286,9 +2292,11 @@ fn openai_worker(
             if std::mem::take(&mut in_speech) {
                 let _ = events.blocking_send(VoiceInputEvent::SpeakingChanged(false));
             }
-            send_operation!(client.clear(), "clear reset OpenAI transcription audio", {
-                break 'worker;
-            });
+            send_operation!(
+                client.clear(|id| preview.retire(id)),
+                "clear reset OpenAI transcription audio",
+                { break 'worker }
+            );
         }
 
         while let Ok(event) =
@@ -2324,19 +2332,15 @@ fn openai_worker(
                 }
             };
             match event {
-                OpenAiRealtimeTranscriptionEvent::Delta { item_id, delta } if live_deltas => {
-                    let allow_new = !controls.is_muted()
-                        && if let Some(turn) = committed.front() {
-                            turn.item_id == item_id
-                        } else {
-                            turn_has_audio && pending_commits.is_empty()
-                        };
-                    if !controls.is_muted() {
-                        if let Some((id, text)) = preview.delta(item_id, &delta, allow_new) {
-                            pending.emit_interim(&events, text, id.to_owned());
-                        }
+                OpenAiRealtimeTranscriptionEvent::Delta {
+                    ref item_id,
+                    ref delta,
+                } if live_deltas => {
+                    if !controls.is_muted()
+                        && (turn_has_audio || !pending_commits.is_empty() || !committed.is_empty())
+                    {
+                        preview.record(item_id.clone(), delta);
                     }
-                    continue;
                 }
                 OpenAiRealtimeTranscriptionEvent::Completed { ref item_id, .. } if live_deltas => {
                     preview.retire(item_id.clone());
@@ -2358,6 +2362,14 @@ fn openai_worker(
                 None,
                 None,
             );
+            if live_deltas && !controls.is_muted() {
+                let item_id = committed.front().map(|turn| turn.item_id.as_str());
+                if item_id.is_some() || (turn_has_audio && pending_commits.is_empty()) {
+                    if let Some((id, text)) = preview.text(item_id) {
+                        pending.emit_interim(&events, text, id.to_owned());
+                    }
+                }
+            }
         }
         if openai_live_result_expired(&pending_commits, &committed, Instant::now()) {
             let _ = pending.reset(&events);
@@ -2535,21 +2547,26 @@ mod tests {
     #[test]
     fn realtime_preview_is_provisional_and_rejects_late_deltas_after_reset() {
         let mut preview = RealtimePreview::default();
-        assert_eq!(preview.delta("old".into(), "too early", false), None);
-        assert_eq!(
-            preview.delta("old".into(), "Hello", true),
-            Some(("old", "Hello"))
-        );
-        assert_eq!(
-            preview.delta("old".into(), " there", true),
-            Some(("old", "Hello there"))
-        );
+        preview.record("old".into(), "Hello");
+        preview.record("old".into(), " there");
+        assert_eq!(preview.text(None), Some(("old", "Hello there")));
         preview.reset();
-        assert_eq!(preview.delta("old".into(), "late", true), None);
-        assert_eq!(
-            preview.delta("next".into(), "New", true),
-            Some(("next", "New"))
-        );
+        preview.record("old".into(), "late");
+        assert_eq!(preview.text(None), None);
+        preview.record("next".into(), "New");
+        assert_eq!(preview.text(None), Some(("next", "New")));
+    }
+
+    #[test]
+    fn realtime_preview_keeps_the_next_utterance_prefix_while_the_first_finishes() {
+        let mut preview = RealtimePreview::default();
+        preview.record("first".into(), "First");
+        preview.record("second".into(), "Second");
+        assert_eq!(preview.text(Some("first")), Some(("first", "First")));
+        preview.retire("first".into());
+        assert_eq!(preview.text(None), Some(("second", "Second")));
+        preview.record("second".into(), " words");
+        assert_eq!(preview.text(None), Some(("second", "Second words")));
     }
 
     #[test]

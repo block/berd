@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufWriter, Read, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -2122,7 +2122,7 @@ fn run_session(config: SessionConfig, pcm_output_fd: RawFd) -> Result<(), String
     let mut input_events: Option<tokio::sync::mpsc::Receiver<VoiceInputEvent>> = None;
     let mut input_controls: Option<VoiceInputControls> = None;
     let mut next_input_token = 1_u64;
-    let mut pending_control = None;
+    let mut pending_controls = VecDeque::new();
     let mut processed_pcm = 0_u64;
     let mut held: Option<HeldPrepare> = None;
     let mut active: Option<ActivePlayback> = None;
@@ -2212,7 +2212,7 @@ fn run_session(config: SessionConfig, pcm_output_fd: RawFd) -> Result<(), String
         let Some(input) = receive_session_input(
             &control_rx,
             &pcm_rx,
-            &mut pending_control,
+            &mut pending_controls,
             &mut processed_pcm,
         ) else {
             continue;
@@ -2361,33 +2361,12 @@ fn run_session(config: SessionConfig, pcm_output_fd: RawFd) -> Result<(), String
                 let readiness =
                     wait_for_input_ready_with(&mut events, INPUT_STARTUP_TIMEOUT, |sdp, reply| {
                         let id = publish_transcription_offer(&mut writer, sdp)?;
-                        loop {
-                            match control_rx.recv_timeout(Duration::from_millis(100)) {
-                                Ok(OrderedControl {
-                                    input:
-                                        Input::Request(SessionRequest::TranscriptionAnswer {
-                                            id: answer_id,
-                                            reply: answer,
-                                        }),
-                                    ..
-                                }) if id == answer_id => {
-                                    return reply.try_send(answer).map_err(|_| {
-                                        "Transcription signaling was cancelled".into()
-                                    })
-                                }
-                                Ok(OrderedControl {
-                                    input: Input::Request(SessionRequest::Shutdown) | Input::Eof,
-                                    ..
-                                })
-                                | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                    return Err("Transcription signaling was cancelled".into())
-                                }
-                                Err(mpsc::RecvTimeoutError::Timeout) if reply.is_closed() => {
-                                    return Err("Transcription signaling timed out".into())
-                                }
-                                _ => {}
-                            }
-                        }
+                        wait_for_transcription_answer(
+                            &control_rx,
+                            &id,
+                            reply,
+                            &mut pending_controls,
+                        )
                     });
                 if let Err(message) = readiness {
                     runtime.cancel();
@@ -2877,6 +2856,42 @@ fn publish_transcription_offer(writer: &mut impl Write, sdp: String) -> Result<S
         },
     )?;
     Ok(id)
+}
+
+fn wait_for_transcription_answer(
+    control_rx: &Receiver<OrderedControl>,
+    id: &str,
+    reply: tokio::sync::mpsc::Sender<berd_call::protocol::TranscriptionReply>,
+    pending_controls: &mut VecDeque<OrderedControl>,
+) -> Result<(), String> {
+    loop {
+        match control_rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(OrderedControl {
+                input:
+                    Input::Request(SessionRequest::TranscriptionAnswer {
+                        id: answer_id,
+                        reply: answer,
+                    }),
+                ..
+            }) if id == answer_id => {
+                return reply
+                    .try_send(answer)
+                    .map_err(|_| "Transcription signaling was cancelled".into())
+            }
+            Ok(OrderedControl {
+                input: Input::Request(SessionRequest::Shutdown) | Input::Eof,
+                ..
+            })
+            | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("Transcription signaling was cancelled".into())
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if reply.is_closed() => {
+                return Err("Transcription signaling timed out".into())
+            }
+            Ok(control) => pending_controls.push_back(control),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -4921,17 +4936,17 @@ impl SessionInputProgress {
 fn receive_session_input(
     control_rx: &Receiver<OrderedControl>,
     pcm_rx: &Receiver<Box<VoiceInputFrame>>,
-    pending_control: &mut Option<OrderedControl>,
+    pending_controls: &mut VecDeque<OrderedControl>,
     processed_pcm: &mut u64,
 ) -> Option<Input> {
-    if pending_control.is_none() {
-        *pending_control = control_rx.try_recv().ok();
+    if pending_controls.is_empty() {
+        pending_controls.extend(control_rx.try_recv().ok());
     }
-    if pending_control
-        .as_ref()
+    if pending_controls
+        .front()
         .is_some_and(|control| control.after_pcm <= *processed_pcm)
     {
-        return pending_control.take().map(|control| control.input);
+        return pending_controls.pop_front().map(|control| control.input);
     }
     match pcm_rx.recv_timeout(Duration::from_millis(10)) {
         Ok(frame) => {
@@ -4939,24 +4954,24 @@ fn receive_session_input(
             Some(Input::Pcm(frame))
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            if pending_control.is_none() {
-                *pending_control = control_rx.try_recv().ok();
+            if pending_controls.is_empty() {
+                pending_controls.extend(control_rx.try_recv().ok());
             }
-            if pending_control
-                .as_ref()
+            if pending_controls
+                .front()
                 .is_some_and(|control| control.after_pcm <= *processed_pcm)
             {
-                pending_control.take().map(|control| control.input)
+                pending_controls.pop_front().map(|control| control.input)
             } else {
                 None
             }
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            if pending_control.is_none() {
-                *pending_control = control_rx.try_recv().ok();
+            if pending_controls.is_empty() {
+                pending_controls.extend(control_rx.try_recv().ok());
             }
-            pending_control
-                .take()
+            pending_controls
+                .pop_front()
                 .map(|control| control.input)
                 .or(Some(Input::Eof))
         }
@@ -7514,7 +7529,7 @@ mod tests {
         drop(control_sender);
         drop(pcm_sender);
 
-        let mut pending = None;
+        let mut pending = VecDeque::new();
         let mut processed = 0;
         assert!(matches!(
             receive_session_input(
@@ -7676,7 +7691,7 @@ mod tests {
             diagnostics
         });
         reached_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let mut pending = None;
+        let mut pending = VecDeque::new();
         let mut processed = 0;
         assert!(matches!(
             receive_session_input(&control_rx, &pcm_rx, &mut pending, &mut processed),
@@ -7712,7 +7727,7 @@ mod tests {
         assert_eq!(diagnostic.lines().count(), 1);
         assert!(diagnostic.len() < 200);
         // The fatal control remains behind every accepted frame.
-        pending = Some(control);
+        pending.push_back(control);
         for _ in 0..INPUT_QUEUE_CAPACITY {
             assert!(matches!(
                 receive_session_input(&control_rx, &pcm_rx, &mut pending, &mut processed),
@@ -7722,6 +7737,51 @@ mod tests {
         assert!(matches!(
             receive_session_input(&control_rx, &pcm_rx, &mut pending, &mut processed),
             Some(Input::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn transcription_signaling_preserves_pipelined_controls() {
+        use berd_call::protocol::TranscriptionReply;
+
+        let (control_tx, control_rx) = mpsc::channel();
+        let (reply, mut replies) = tokio::sync::mpsc::channel(1);
+        for (after_pcm, json) in [
+            (0, r#"{"type":"set_input_muted","id":10,"active":true}"#),
+            (1, r#"{"type":"reset_input","id":11}"#),
+            (
+                1,
+                r#"{"type":"transcription_answer","id":"offer","reply":{"outcome":"failed","message":"fixture"}}"#,
+            ),
+        ] {
+            control_tx
+                .send(OrderedControl {
+                    after_pcm,
+                    input: Input::Request(serde_json::from_str(json).unwrap()),
+                })
+                .unwrap();
+        }
+        let mut deferred = VecDeque::new();
+        wait_for_transcription_answer(&control_rx, "offer", reply, &mut deferred).unwrap();
+        assert!(
+            matches!(replies.try_recv(), Ok(TranscriptionReply::Failed { message }) if message == "fixture")
+        );
+        assert!(matches!(
+            deferred.pop_front(),
+            Some(OrderedControl {
+                after_pcm: 0,
+                input: Input::Request(SessionRequest::SetInputMuted {
+                    id: 10,
+                    active: true
+                }),
+            })
+        ));
+        assert!(matches!(
+            deferred.pop_front(),
+            Some(OrderedControl {
+                after_pcm: 1,
+                input: Input::Request(SessionRequest::ResetInput { id: 11 }),
+            })
         ));
     }
 
