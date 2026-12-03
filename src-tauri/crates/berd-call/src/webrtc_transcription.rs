@@ -1,4 +1,4 @@
-use std::{sync::Arc, time::Duration};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use opus::{Application, Channels, Encoder};
 use tokio::sync::{mpsc, oneshot, Notify};
@@ -41,21 +41,44 @@ pub(crate) struct WebRtcTranscription {
 impl WebRtcTranscription {
     pub(crate) async fn connect(
         exchange: impl AsyncFnOnce(String) -> Result<TranscriptionAnswer, String>,
-    ) -> Result<Self, String> {
+        cancelled: impl Future<Output = ()>,
+        timeout: Duration,
+    ) -> Result<Option<Self>, String> {
+        let peer = Self::new_peer().await?;
+        Self::connect_peer(peer, exchange, cancelled, timeout).await
+    }
+
+    async fn new_peer() -> Result<Arc<RTCPeerConnection>, String> {
         install_crypto_provider();
         let mut media = MediaEngine::default();
         media
             .register_default_codecs()
             .map_err(|error| error.to_string())?;
         let api = APIBuilder::new().with_media_engine(media).build();
-        let peer = Arc::new(
-            api.new_peer_connection(RTCConfiguration::default())
-                .await
-                .map_err(|error| error.to_string())?,
-        );
-        let result = Self::negotiate(peer.clone(), exchange).await;
-        if result.is_err() {
-            let _ = peer.close().await;
+        let peer = api
+            .new_peer_connection(RTCConfiguration::default())
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Arc::new(peer))
+    }
+
+    async fn connect_peer(
+        peer: Arc<RTCPeerConnection>,
+        exchange: impl AsyncFnOnce(String) -> Result<TranscriptionAnswer, String>,
+        cancelled: impl Future<Output = ()>,
+        timeout: Duration,
+    ) -> Result<Option<Self>, String> {
+        let result = tokio::select! {
+            result = tokio::time::timeout(timeout, Self::negotiate(peer.clone(), exchange)) => {
+                match result {
+                    Ok(result) => result.map(Some),
+                    Err(_) => Err("WebRTC transcription connection timed out".into()),
+                }
+            }
+            () = cancelled => Ok(None),
+        };
+        if !matches!(result, Ok(Some(_))) {
+            let _ = tokio::time::timeout(Duration::from_secs(1), peer.close()).await;
         }
         result
     }
@@ -247,6 +270,27 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn cancelled_offer_closes_the_peer_before_returning() {
+        let peer = WebRtcTranscription::new_peer().await.unwrap();
+        let cancelling = Notify::new();
+        let connection = WebRtcTranscription::connect_peer(
+            peer.clone(),
+            async |_| {
+                cancelling.notify_one();
+                std::future::pending().await
+            },
+            cancelling.notified(),
+            Duration::from_secs(4),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), connection)
+            .await
+            .expect("abandoned offers should stop on cancellation")
+            .unwrap();
+        assert!(result.is_none());
+        assert_eq!(peer.connection_state(), RTCPeerConnectionState::Closed);
+    }
+
+    #[tokio::test]
     async fn audio_yields_a_delta_before_commit_and_a_final_after() {
         install_crypto_provider();
         tokio::time::timeout(Duration::from_secs(15), async {
@@ -307,8 +351,9 @@ mod tests {
                     sdp: server.local_description().await.unwrap().sdp,
                     max_seconds: Some(60),
                 })
-            })
+            }, std::future::pending(), Duration::from_secs(10))
             .await
+            .unwrap()
             .unwrap();
 
             client.append(&[0; 960]).await.unwrap();

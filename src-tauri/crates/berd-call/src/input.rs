@@ -1904,11 +1904,6 @@ where
     E: std::fmt::Display,
 {
     runtime.block_on(async {
-        let wait_for_shutdown = async {
-            while !shutdown.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
         tokio::select! {
             result = tokio::time::timeout(timeout, future) => {
                 match result {
@@ -1917,9 +1912,15 @@ where
                     Err(_) => Err(format!("{action}: operation timed out")),
                 }
             }
-            () = wait_for_shutdown => Ok(None),
+            () = wait_for_openai_shutdown(shutdown) => Ok(None),
         }
     })
+}
+
+async fn wait_for_openai_shutdown(shutdown: &AtomicBool) {
+    while !shutdown.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 fn block_on_openai_timeout<F>(
@@ -2099,18 +2100,27 @@ enum RealtimeConnection {
 }
 
 impl RealtimeConnection {
-    async fn connect(
+    fn connect(
         config: RealtimeConfig,
         events: &tokio_mpsc::Sender<VoiceInputEvent>,
-    ) -> Result<Self, String> {
+        runtime: &tokio::runtime::Runtime,
+        shutdown: &AtomicBool,
+    ) -> Result<Option<Self>, String> {
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
         match config {
-            RealtimeConfig::WebSocket(config) => {
-                let mut client = OpenAiRealtimeTranscriptionClient::connect(config).await?;
-                client.configure().await?;
-                Ok(Self::WebSocket(Box::new(client)))
-            }
-            RealtimeConfig::WebRtc => {
-                let client = WebRtcTranscription::connect(
+            RealtimeConfig::WebSocket(config) => block_on_openai_operation(
+                runtime,
+                shutdown,
+                async {
+                    let mut client = OpenAiRealtimeTranscriptionClient::connect(config).await?;
+                    client.configure().await?;
+                    Ok::<_, String>(Self::WebSocket(Box::new(client)))
+                },
+                "connect to realtime transcription",
+                CONNECT_TIMEOUT,
+            ),
+            RealtimeConfig::WebRtc => runtime
+                .block_on(WebRtcTranscription::connect(
                     async |sdp| -> Result<TranscriptionAnswer, String> {
                         let (reply, mut answer) = tokio_mpsc::channel(1);
                         events
@@ -2126,10 +2136,10 @@ impl RealtimeConnection {
                             TranscriptionReply::Failed { message } => Err(message),
                         }
                     },
-                )
-                .await?;
-                Ok(Self::WebRtc(Box::new(client)))
-            }
+                    wait_for_openai_shutdown(shutdown),
+                    CONNECT_TIMEOUT,
+                ))
+                .map(|client| client.map(|client| Self::WebRtc(Box::new(client)))),
         }
     }
 
@@ -2208,13 +2218,7 @@ fn openai_worker(
             return;
         }
     };
-    let connection = block_on_openai_operation(
-        &runtime,
-        &shutdown,
-        RealtimeConnection::connect(config, &events),
-        "connect to realtime transcription",
-        Duration::from_secs(30),
-    );
+    let connection = RealtimeConnection::connect(config, &events, &runtime, &shutdown);
     let client = match connection {
         Ok(Some(client)) => client,
         Ok(None) => return,
