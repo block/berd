@@ -152,6 +152,8 @@ berd-call session --stt-backend openai --stt-url wss://proxy.example/v1/realtime
 
 The two URL flags take full endpoints and override only their matching service for that call. Without an override, each service uses its OpenAI endpoint (or its existing environment override). Each service reads its own key, `OPENAI_STT_API_KEY` (`--stt-url`) or `OPENAI_TTS_API_KEY` (`--tts-url`), and falls back to `OPENAI_API_KEY` when it is unset or blank; the desktop app stores keys separately by endpoint URL in Keychain.
 
+A host application can run `berd-call start --stream --stt-backend webrtc` to use a compatible Realtime transcription peer. When the CLI emits a `transcription_offer` record, exchange its `sdp` with the selected provider. Write one JSON line to the CLI’s stdin with the same `id` and `reply: { "outcome": "answered", "answer": { "sdp": "...", "max_seconds": 3600 } }` or `reply: { "outcome": "failed", "message": "..." }`. The host owns provider authentication. The CLI sends microphone audio on the peer’s audio track and receives interim and final transcripts on its `oai-events` data channel. The backend is selected per invocation so an ordinary start can use its saved recognizer.
+
 The default Siri backend still requires an exact installed voice name and
 language. Missing or unavailable Siri voice configuration and an unavailable
 current-locale macOS speech model fail startup with setup guidance. The session

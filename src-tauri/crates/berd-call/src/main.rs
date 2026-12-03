@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, BufWriter, Read, Write};
 use std::os::fd::RawFd;
 use std::path::{Path, PathBuf};
@@ -163,6 +163,7 @@ enum SttBackendConfig {
     Macos,
     Parakeet { model_dir: PathBuf },
     OpenAi,
+    WebRtc,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -793,6 +794,15 @@ fn validate_session_arguments(arguments: &[String]) -> Result<(), String> {
     }
 }
 
+fn uses_webrtc_transcription(arguments: &[String]) -> bool {
+    arguments.get(1..).is_some_and(|arguments| {
+        arguments
+            .chunks_exact(2)
+            .rfind(|pair| pair[0] == "--stt-backend")
+            .is_some_and(|pair| pair[1] == "webrtc")
+    })
+}
+
 fn parse_start_args(args: &[String]) -> Result<StartOptions, ParseFailure> {
     let mut port = 5222_u16;
     let mut port_seen = false;
@@ -844,6 +854,10 @@ fn parse_start_args(args: &[String]) -> Result<StartOptions, ParseFailure> {
         }
     }
     validate_session_arguments(&session_arguments)?;
+    if uses_webrtc_transcription(&session_arguments) && transcript != TranscriptDestination::Stdout
+    {
+        return Err("WebRTC transcription requires --stream for signaling".into());
+    }
     if non_blocking && transcript == TranscriptDestination::None {
         return Err(
             "non-blocking speech requires --stream or --codex for interruption and failure events"
@@ -914,7 +928,8 @@ fn parse_saved_start_args_at(args: &[String], path: PathBuf) -> Result<StartOpti
             }
         }
     }
-    saved.arguments = saved_settings::persistable_arguments(&options.session_arguments[1..]);
+    saved.arguments =
+        saved_settings::persistable_call_arguments(&options.session_arguments, &saved.arguments);
     options.saved = Some((path, saved));
     Ok(options)
 }
@@ -2107,7 +2122,7 @@ fn run_session(config: SessionConfig, pcm_output_fd: RawFd) -> Result<(), String
     let mut input_events: Option<tokio::sync::mpsc::Receiver<VoiceInputEvent>> = None;
     let mut input_controls: Option<VoiceInputControls> = None;
     let mut next_input_token = 1_u64;
-    let mut pending_control = None;
+    let mut pending_controls = VecDeque::new();
     let mut processed_pcm = 0_u64;
     let mut held: Option<HeldPrepare> = None;
     let mut active: Option<ActivePlayback> = None;
@@ -2197,7 +2212,7 @@ fn run_session(config: SessionConfig, pcm_output_fd: RawFd) -> Result<(), String
         let Some(input) = receive_session_input(
             &control_rx,
             &pcm_rx,
-            &mut pending_control,
+            &mut pending_controls,
             &mut processed_pcm,
         ) else {
             continue;
@@ -2263,6 +2278,7 @@ fn run_session(config: SessionConfig, pcm_output_fd: RawFd) -> Result<(), String
                     return Ok(());
                 }
             }
+            Input::Request(SessionRequest::TranscriptionAnswer { .. }) => {}
             Input::Request(SessionRequest::Shutdown) => {
                 reject_tts_configuration_update(
                     &mut tts_update,
@@ -2342,7 +2358,20 @@ fn run_session(config: SessionConfig, pcm_output_fd: RawFd) -> Result<(), String
                         return Ok(());
                     }
                 };
-                let readiness = wait_for_input_ready(&mut events, INPUT_STARTUP_TIMEOUT);
+                let readiness = wait_for_input_ready_with(
+                    &mut events,
+                    INPUT_STARTUP_TIMEOUT,
+                    |sdp, reply, deadline| {
+                        let id = publish_transcription_offer(&mut writer, sdp)?;
+                        wait_for_transcription_answer(
+                            &control_rx,
+                            &id,
+                            reply,
+                            &mut pending_controls,
+                            deadline,
+                        )
+                    },
+                );
                 if let Err(message) = readiness {
                     runtime.cancel();
                     let write_result = write_protocol_fatal(
@@ -2821,20 +2850,94 @@ fn write_audio_control_request(
     write_message(writer, &message)
 }
 
+fn publish_transcription_offer(writer: &mut impl Write, sdp: String) -> Result<String, String> {
+    let id = uuid::Uuid::new_v4().to_string();
+    write_message(
+        writer,
+        &SessionMessage::TranscriptionOffer {
+            id: id.clone(),
+            sdp,
+        },
+    )?;
+    Ok(id)
+}
+
+fn wait_for_transcription_answer(
+    control_rx: &Receiver<OrderedControl>,
+    id: &str,
+    reply: tokio::sync::mpsc::Sender<berd_call::protocol::TranscriptionReply>,
+    pending_controls: &mut VecDeque<OrderedControl>,
+    deadline: Instant,
+) -> Result<(), String> {
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || reply.is_closed() {
+            return Err("Transcription signaling timed out".into());
+        }
+        match control_rx.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(OrderedControl {
+                input:
+                    Input::Request(SessionRequest::TranscriptionAnswer {
+                        id: answer_id,
+                        reply: answer,
+                    }),
+                ..
+            }) if id == answer_id => {
+                return reply
+                    .try_send(answer)
+                    .map_err(|_| "Transcription signaling was cancelled".into());
+            }
+            Ok(OrderedControl {
+                input: Input::Request(SessionRequest::Shutdown) | Input::Eof,
+                ..
+            })
+            | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("Transcription signaling was cancelled".into());
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) if reply.is_closed() => {
+                return Err("Transcription signaling timed out".into());
+            }
+            Ok(control) => pending_controls.push_back(control),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
+#[cfg(test)]
 fn wait_for_input_ready(
     events: &mut tokio::sync::mpsc::Receiver<VoiceInputEvent>,
     timeout: Duration,
+) -> Result<(), String> {
+    wait_for_input_ready_with(events, timeout, |_, _, _| {
+        Err("unexpected transcription offer".into())
+    })
+}
+
+fn wait_for_input_ready_with(
+    events: &mut tokio::sync::mpsc::Receiver<VoiceInputEvent>,
+    timeout: Duration,
+    mut answer: impl FnMut(
+        String,
+        tokio::sync::mpsc::Sender<berd_call::protocol::TranscriptionReply>,
+        Instant,
+    ) -> Result<(), String>,
 ) -> Result<(), String> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
         .map_err(|error| format!("initialize voice input readiness wait: {error}"))?;
-    match runtime.block_on(async { tokio::time::timeout(timeout, events.recv()).await }) {
-        Ok(Some(VoiceInputEvent::Ready)) => Ok(()),
-        Ok(Some(VoiceInputEvent::Failed(message))) => Err(message),
-        Ok(Some(_)) => Err("voice input emitted data before readiness".into()),
-        Ok(None) => Err("voice input stopped before readiness".into()),
-        Err(_) => Err("voice input readiness timed out".into()),
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        match runtime.block_on(async { tokio::time::timeout_at(deadline, events.recv()).await }) {
+            Ok(Some(VoiceInputEvent::Ready)) => return Ok(()),
+            Ok(Some(VoiceInputEvent::Failed(message))) => return Err(message),
+            Ok(Some(VoiceInputEvent::TranscriptionOffer { sdp, reply })) => {
+                answer(sdp, reply, deadline.into_std())?
+            }
+            Ok(Some(_)) => return Err("voice input emitted data before readiness".into()),
+            Ok(None) => return Err("voice input stopped before readiness".into()),
+            Err(_) => return Err("voice input readiness timed out".into()),
+        }
     }
 }
 
@@ -3098,11 +3201,15 @@ fn build_stt_backend_config(
             }
             Ok(SttBackendConfig::Parakeet { model_dir })
         }
-        "openai" => {
+        "openai" | "webrtc" => {
             if stt_model_dir.is_some() {
                 return Err("--stt-model-dir is only valid with Parakeet STT".into());
             }
-            Ok(SttBackendConfig::OpenAi)
+            Ok(if stt_backend == "openai" {
+                SttBackendConfig::OpenAi
+            } else {
+                SttBackendConfig::WebRtc
+            })
         }
         value => Err(format!("unsupported STT backend: {value}")),
     }
@@ -3565,6 +3672,9 @@ fn stt_benchmark_target(config: &SttBackendConfig) -> Result<SttBenchmarkTarget,
                 Err("macOS speech recognition is only available on macOS".into())
             }
         }
+        SttBackendConfig::WebRtc => {
+            Err("WebRTC requires a signaling host and is not a benchmark backend".into())
+        }
         SttBackendConfig::OpenAi => {
             let (model, model_source) = if let Some(model) =
                 std::env::var("OPENAI_TRANSCRIPTION_MODEL")
@@ -3902,6 +4012,7 @@ fn create_input_runtime(
                 );
             }
         }
+        SttBackendConfig::WebRtc => VoiceInputEngineConfig::WebRtc,
         SttBackendConfig::OpenAi => {
             let api_key = berd_call::openai::openai_key("OPENAI_STT_API_KEY").ok_or_else(|| {
                 "OPENAI_STT_API_KEY or OPENAI_API_KEY is required for OpenAI STT".to_string()
@@ -4068,6 +4179,8 @@ fn public_stt_startup_error(config: &SttBackendConfig) -> String {
             "Parakeet speech recognition could not initialize; verify the selected model bundle"
                 .into()
         }
+        SttBackendConfig::WebRtc =>
+            "Could not connect to the WebRTC transcription provider.".into(),
         SttBackendConfig::OpenAi => {
             "OpenAI speech recognition could not initialize; verify OPENAI_STT_API_KEY or OPENAI_API_KEY and the selected transcription model"
                 .into()
@@ -4330,6 +4443,9 @@ fn handle_voice_input_event(
     writer: &mut impl Write,
 ) -> Result<(), String> {
     match event {
+        VoiceInputEvent::TranscriptionOffer { .. } => {
+            return Err("unexpected transcription offer".into())
+        }
         VoiceInputEvent::Ready => {
             return Err("voice input emitted a duplicate readiness event".into())
         }
@@ -4832,17 +4948,17 @@ impl SessionInputProgress {
 fn receive_session_input(
     control_rx: &Receiver<OrderedControl>,
     pcm_rx: &Receiver<Box<VoiceInputFrame>>,
-    pending_control: &mut Option<OrderedControl>,
+    pending_controls: &mut VecDeque<OrderedControl>,
     processed_pcm: &mut u64,
 ) -> Option<Input> {
-    if pending_control.is_none() {
-        *pending_control = control_rx.try_recv().ok();
+    if pending_controls.is_empty() {
+        pending_controls.extend(control_rx.try_recv().ok());
     }
-    if pending_control
-        .as_ref()
+    if pending_controls
+        .front()
         .is_some_and(|control| control.after_pcm <= *processed_pcm)
     {
-        return pending_control.take().map(|control| control.input);
+        return pending_controls.pop_front().map(|control| control.input);
     }
     match pcm_rx.recv_timeout(Duration::from_millis(10)) {
         Ok(frame) => {
@@ -4850,24 +4966,24 @@ fn receive_session_input(
             Some(Input::Pcm(frame))
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
-            if pending_control.is_none() {
-                *pending_control = control_rx.try_recv().ok();
+            if pending_controls.is_empty() {
+                pending_controls.extend(control_rx.try_recv().ok());
             }
-            if pending_control
-                .as_ref()
+            if pending_controls
+                .front()
                 .is_some_and(|control| control.after_pcm <= *processed_pcm)
             {
-                pending_control.take().map(|control| control.input)
+                pending_controls.pop_front().map(|control| control.input)
             } else {
                 None
             }
         }
         Err(mpsc::RecvTimeoutError::Disconnected) => {
-            if pending_control.is_none() {
-                *pending_control = control_rx.try_recv().ok();
+            if pending_controls.is_empty() {
+                pending_controls.extend(control_rx.try_recv().ok());
             }
-            pending_control
-                .take()
+            pending_controls
+                .pop_front()
                 .map(|control| control.input)
                 .or(Some(Input::Eof))
         }
@@ -4996,6 +5112,7 @@ fn validate_request(request: SessionRequest) -> Result<SessionRequest, String> {
         | SessionRequest::AudioDrained { .. }
         | SessionRequest::AudioFailed { .. }
         | SessionRequest::AudioCancelled { .. }
+        | SessionRequest::TranscriptionAnswer { .. }
         | SessionRequest::Shutdown => None,
     };
     if id == Some(0) {
@@ -7424,7 +7541,7 @@ mod tests {
         drop(control_sender);
         drop(pcm_sender);
 
-        let mut pending = None;
+        let mut pending = VecDeque::new();
         let mut processed = 0;
         assert!(matches!(
             receive_session_input(
@@ -7586,7 +7703,7 @@ mod tests {
             diagnostics
         });
         reached_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-        let mut pending = None;
+        let mut pending = VecDeque::new();
         let mut processed = 0;
         assert!(matches!(
             receive_session_input(&control_rx, &pcm_rx, &mut pending, &mut processed),
@@ -7622,7 +7739,7 @@ mod tests {
         assert_eq!(diagnostic.lines().count(), 1);
         assert!(diagnostic.len() < 200);
         // The fatal control remains behind every accepted frame.
-        pending = Some(control);
+        pending.push_back(control);
         for _ in 0..INPUT_QUEUE_CAPACITY {
             assert!(matches!(
                 receive_session_input(&control_rx, &pcm_rx, &mut pending, &mut processed),
@@ -7633,6 +7750,83 @@ mod tests {
             receive_session_input(&control_rx, &pcm_rx, &mut pending, &mut processed),
             Some(Input::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn transcription_signaling_preserves_pipelined_controls() {
+        use berd_call::protocol::TranscriptionReply;
+
+        let (control_tx, control_rx) = mpsc::channel();
+        let (reply, mut replies) = tokio::sync::mpsc::channel(1);
+        for (after_pcm, json) in [
+            (0, r#"{"type":"set_input_muted","id":10,"active":true}"#),
+            (1, r#"{"type":"reset_input","id":11}"#),
+            (
+                1,
+                r#"{"type":"transcription_answer","id":"offer","reply":{"outcome":"failed","message":"fixture"}}"#,
+            ),
+        ] {
+            control_tx
+                .send(OrderedControl {
+                    after_pcm,
+                    input: Input::Request(serde_json::from_str(json).unwrap()),
+                })
+                .unwrap();
+        }
+        let mut deferred = VecDeque::new();
+        wait_for_transcription_answer(
+            &control_rx,
+            "offer",
+            reply,
+            &mut deferred,
+            Instant::now() + Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(
+            matches!(replies.try_recv(), Ok(TranscriptionReply::Failed { message }) if message == "fixture")
+        );
+        assert!(matches!(
+            deferred.pop_front(),
+            Some(OrderedControl {
+                after_pcm: 0,
+                input: Input::Request(SessionRequest::SetInputMuted {
+                    id: 10,
+                    active: true
+                }),
+            })
+        ));
+        assert!(matches!(
+            deferred.pop_front(),
+            Some(OrderedControl {
+                after_pcm: 1,
+                input: Input::Request(SessionRequest::ResetInput { id: 11 }),
+            })
+        ));
+    }
+
+    #[test]
+    fn transcription_signaling_leaves_queued_controls_when_the_worker_cancelled() {
+        let (control_tx, control_rx) = mpsc::channel();
+        let (reply, replies) = tokio::sync::mpsc::channel(1);
+        drop(replies);
+        control_tx
+            .send(OrderedControl {
+                after_pcm: 0,
+                input: Input::Request(SessionRequest::ResetInput { id: 11 }),
+            })
+            .unwrap();
+        drop(control_tx);
+        let mut deferred = VecDeque::new();
+        assert!(wait_for_transcription_answer(
+            &control_rx,
+            "offer",
+            reply,
+            &mut deferred,
+            Instant::now() + Duration::from_secs(1)
+        )
+        .is_err());
+        assert!(deferred.is_empty());
+        assert!(control_rx.try_recv().is_ok());
     }
 
     #[test]
@@ -8505,6 +8699,48 @@ mod tests {
             failure["message"],
             "playback worker disconnected during shutdown"
         );
+    }
+
+    #[test]
+    fn start_webrtc_requires_stream_and_keeps_the_saved_recognizer() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("settings.json");
+        let mut saved = saved_settings::SavedSettings::default();
+        saved.arguments = [
+            "--stt-backend",
+            "parakeet",
+            "--stt-model-dir",
+            "/models/parakeet",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        saved_settings::save(&path, &saved).unwrap();
+        let mut args = [
+            "berd-call",
+            "start",
+            "--voice",
+            "Aaron",
+            "--language",
+            "en-US",
+            "--stt-backend",
+            "webrtc",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        assert!(parse_saved_start_args_at(&args, path.clone()).is_err());
+        args.push("--stream".into());
+        let options = parse_saved_start_args_at(&args, path).unwrap();
+        assert!(uses_webrtc_transcription(&options.session_arguments));
+        let saved = options.saved.unwrap().1;
+        assert!(saved.arguments.ends_with(
+            &[
+                "--stt-backend",
+                "parakeet",
+                "--stt-model-dir",
+                "/models/parakeet"
+            ]
+            .map(str::to_owned)
+        ));
     }
 
     #[test]

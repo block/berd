@@ -128,7 +128,7 @@ impl Context {
         };
         let (rate, voice) = (tts.rate(), tts.voice());
         Some(Self {
-            input: ["macos", "parakeet", "openai"]
+            input: ["macos", "parakeet", "openai", "webrtc"]
                 .into_iter()
                 .find(|known| *known == input)?,
             output,

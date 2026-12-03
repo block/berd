@@ -4,6 +4,10 @@
 //! transcript delivery. This module owns recognition, VAD, mute/reset epochs,
 //! assistant input policy, and bounded engine shutdown.
 
+use crate::{
+    protocol::{TranscriptionAnswer, TranscriptionReply},
+    webrtc_transcription::WebRtcTranscription,
+};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
     path::PathBuf,
@@ -78,6 +82,7 @@ impl VoiceInputFrame {
 }
 
 pub enum VoiceInputEngineConfig {
+    WebRtc,
     Parakeet {
         model_dir: PathBuf,
     },
@@ -120,6 +125,10 @@ impl FinalTranscriptStorageReceipt {
 }
 
 pub enum VoiceInputEvent {
+    TranscriptionOffer {
+        sdp: String,
+        reply: tokio_mpsc::Sender<TranscriptionReply>,
+    },
     Ready,
     SpeakingChanged(bool),
     /// Agent speech admission hold, which may expire before recognition finishes.
@@ -558,6 +567,21 @@ impl VoiceInputRuntime {
                     )
                 }),
             ),
+            VoiceInputEngineConfig::WebRtc => (
+                "berd-webrtc-stt",
+                Box::new(move || {
+                    openai_worker(
+                        RealtimeConfig::WebRtc,
+                        frame_rx,
+                        event_tx,
+                        worker_shutdown,
+                        worker_discard,
+                        worker_shutdown_epoch,
+                        worker_controls,
+                        speech_threshold,
+                    )
+                }),
+            ),
             VoiceInputEngineConfig::OpenAi {
                 endpoint,
                 api_key,
@@ -566,7 +590,9 @@ impl VoiceInputRuntime {
                 "berd-openai-stt",
                 Box::new(move || {
                     openai_worker(
-                        OpenAiRealtimeTranscriptionConfig::new(endpoint, api_key, model),
+                        RealtimeConfig::WebSocket(OpenAiRealtimeTranscriptionConfig::new(
+                            endpoint, api_key, model,
+                        )),
                         frame_rx,
                         event_tx,
                         worker_shutdown,
@@ -1871,28 +1897,30 @@ fn block_on_openai_operation<F, T, E>(
     shutdown: &AtomicBool,
     future: F,
     action: &str,
+    timeout: Duration,
 ) -> Result<Option<T>, String>
 where
     F: std::future::Future<Output = Result<T, E>>,
     E: std::fmt::Display,
 {
     runtime.block_on(async {
-        let wait_for_shutdown = async {
-            while !shutdown.load(Ordering::Acquire) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        };
         tokio::select! {
-            result = tokio::time::timeout(OPENAI_NETWORK_OPERATION_TIMEOUT, future) => {
+            result = tokio::time::timeout(timeout, future) => {
                 match result {
                     Ok(Ok(value)) => Ok(Some(value)),
                     Ok(Err(error)) => Err(format!("{action}: {error}")),
                     Err(_) => Err(format!("{action}: operation timed out")),
                 }
             }
-            () = wait_for_shutdown => Ok(None),
+            () = wait_for_openai_shutdown(shutdown) => Ok(None),
         }
     })
+}
+
+async fn wait_for_openai_shutdown(shutdown: &AtomicBool) {
+    while !shutdown.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 fn block_on_openai_timeout<F>(
@@ -1914,6 +1942,8 @@ fn record_openai_event(
     completed: &mut HashMap<String, String>,
 ) -> Option<OpenAiCommittedTurn> {
     match event {
+        OpenAiRealtimeTranscriptionEvent::Cleared
+        | OpenAiRealtimeTranscriptionEvent::Delta { .. } => None,
         OpenAiRealtimeTranscriptionEvent::Committed { item_id } => {
             let pending = pending_commits.pop_front()?;
             let turn = OpenAiCommittedTurn {
@@ -1992,6 +2022,9 @@ fn deliver_openai_turns(
         let storage_deadline = (Some(turn.item_id.as_str()) == final_item_id)
             .then_some(final_storage_deadline)
             .flatten();
+        if pending.interim_recognition_id == turn.item_id {
+            pending.clear_interim(events);
+        }
         if !text.is_empty() {
             let _ = send_final(
                 events,
@@ -2004,6 +2037,51 @@ fn deliver_openai_turns(
     }
 }
 
+#[derive(Default)]
+struct RealtimePreview {
+    items: VecDeque<(String, String)>,
+    retired: VecDeque<String>,
+}
+
+impl RealtimePreview {
+    fn record(&mut self, id: String, delta: &str) {
+        if self.retired.contains(&id) || delta.len() > 64 * 1024 {
+            return;
+        }
+        if let Some((_, text)) = self.items.iter_mut().find(|(item, _)| *item == id) {
+            if text.len() + delta.len() <= 64 * 1024 {
+                text.push_str(delta);
+            }
+        } else if self.items.len() < 16 {
+            self.items.push_back((id, delta.to_owned()));
+        }
+    }
+
+    fn text(&self, item_id: Option<&str>) -> Option<(&str, &str)> {
+        let (id, text) = match item_id {
+            Some(id) => self.items.iter().find(|(item, _)| item == id),
+            None => self.items.front(),
+        }?;
+        Some((id, text))
+    }
+
+    fn retire(&mut self, id: String) {
+        self.items.retain(|(item, _)| *item != id);
+        if !self.retired.contains(&id) {
+            self.retired.push_back(id);
+            if self.retired.len() > 16 {
+                self.retired.pop_front();
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        while let Some((id, _)) = self.items.pop_front() {
+            self.retire(id);
+        }
+    }
+}
+
 fn push_pre_roll(pre_roll: &mut VecDeque<Vec<u8>>, pcm: Vec<u8>) {
     pre_roll.push_back(pcm);
     while pre_roll.len() > OPENAI_PRE_ROLL_FRAMES {
@@ -2011,9 +2089,113 @@ fn push_pre_roll(pre_roll: &mut VecDeque<Vec<u8>>, pcm: Vec<u8>) {
     }
 }
 
+enum RealtimeConfig {
+    WebSocket(OpenAiRealtimeTranscriptionConfig),
+    WebRtc,
+}
+
+enum RealtimeConnection {
+    WebSocket(Box<OpenAiRealtimeTranscriptionClient>),
+    WebRtc(Box<WebRtcTranscription>),
+}
+
+impl RealtimeConnection {
+    fn connect(
+        config: RealtimeConfig,
+        events: &tokio_mpsc::Sender<VoiceInputEvent>,
+        runtime: &tokio::runtime::Runtime,
+        shutdown: &AtomicBool,
+    ) -> Result<Option<Self>, String> {
+        const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+        match config {
+            RealtimeConfig::WebSocket(config) => block_on_openai_operation(
+                runtime,
+                shutdown,
+                async {
+                    let mut client = OpenAiRealtimeTranscriptionClient::connect(config).await?;
+                    client.configure().await?;
+                    Ok::<_, String>(Self::WebSocket(Box::new(client)))
+                },
+                "connect to realtime transcription",
+                CONNECT_TIMEOUT,
+            ),
+            RealtimeConfig::WebRtc => runtime
+                .block_on(WebRtcTranscription::connect(
+                    async |sdp| -> Result<TranscriptionAnswer, String> {
+                        let (reply, mut answer) = tokio_mpsc::channel(1);
+                        events
+                            .send(VoiceInputEvent::TranscriptionOffer { sdp, reply })
+                            .await
+                            .map_err(|_| "Transcription signaling host stopped")?;
+                        match answer
+                            .recv()
+                            .await
+                            .ok_or("Transcription signaling was cancelled")?
+                        {
+                            TranscriptionReply::Answered { answer } => Ok(answer),
+                            TranscriptionReply::Failed { message } => Err(message),
+                        }
+                    },
+                    wait_for_openai_shutdown(shutdown),
+                    CONNECT_TIMEOUT,
+                ))
+                .map(|client| client.map(|client| Self::WebRtc(Box::new(client)))),
+        }
+    }
+
+    async fn append_pcm16le_24khz(&mut self, pcm: &[u8]) -> Result<(), String> {
+        match self {
+            Self::WebSocket(client) => client.append_pcm16le_24khz(pcm).await,
+            Self::WebRtc(client) => client.append(pcm).await,
+        }
+    }
+
+    async fn clear(&mut self, discard_item: impl FnMut(String)) -> Result<(), String> {
+        match self {
+            Self::WebSocket(client) => client.clear().await,
+            Self::WebRtc(client) => client.clear(discard_item).await,
+        }
+    }
+
+    async fn commit(&mut self) -> Result<(), String> {
+        match self {
+            Self::WebSocket(client) => client.commit().await,
+            Self::WebRtc(client) => client.command("input_audio_buffer.commit").await,
+        }
+    }
+
+    async fn next_event(&mut self) -> Result<OpenAiRealtimeTranscriptionEvent, TranscriptionError> {
+        match self {
+            Self::WebSocket(client) => client.next_event().await,
+            Self::WebRtc(client) => client.next_event().await,
+        }
+    }
+
+    async fn close(&self) {
+        if let Self::WebRtc(client) = self {
+            client.close().await;
+        }
+    }
+}
+
+struct WorkerConnection<'a> {
+    client: RealtimeConnection,
+    runtime: &'a tokio::runtime::Runtime,
+}
+
+impl Drop for WorkerConnection<'_> {
+    fn drop(&mut self) {
+        let _ = block_on_openai_timeout(
+            self.runtime,
+            OPENAI_FINAL_WRITE_TIMEOUT,
+            self.client.close(),
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn openai_worker(
-    config: OpenAiRealtimeTranscriptionConfig,
+    config: RealtimeConfig,
     frames: Receiver<QueuedFrame>,
     events: tokio_mpsc::Sender<VoiceInputEvent>,
     shutdown: Arc<AtomicBool>,
@@ -2036,13 +2218,8 @@ fn openai_worker(
             return;
         }
     };
-    let connection = block_on_openai_operation(
-        &runtime,
-        &shutdown,
-        OpenAiRealtimeTranscriptionClient::connect(config),
-        "connect to OpenAI realtime transcription",
-    );
-    let mut client = match connection {
+    let connection = RealtimeConnection::connect(config, &events, &runtime, &shutdown);
+    let client = match connection {
         Ok(Some(client)) => client,
         Ok(None) => return,
         Err(error) => {
@@ -2050,20 +2227,11 @@ fn openai_worker(
             return;
         }
     };
-    match block_on_openai_operation(
-        &runtime,
-        &shutdown,
-        client.configure(),
-        "configure OpenAI realtime transcription",
-    ) {
-        Ok(Some(())) => {}
-        Ok(None) => return,
-        Err(error) => {
-            let _ = events.blocking_send(VoiceInputEvent::Failed(error));
-            return;
-        }
-    }
-
+    let mut connection = WorkerConnection {
+        client,
+        runtime: &runtime,
+    };
+    let client = &mut connection.client;
     let mut resampler = match Fft::<f32>::new(
         INPUT_SAMPLE_RATE,
         24_000,
@@ -2094,13 +2262,21 @@ fn openai_worker(
     let mut committed = VecDeque::<OpenAiCommittedTurn>::new();
     let mut completed = HashMap::<String, String>::new();
     let mut pending = PendingRecognitions::new();
+    let mut preview = RealtimePreview::default();
+    let live_deltas = matches!(client, RealtimeConnection::WebRtc(_));
     if events.blocking_send(VoiceInputEvent::Ready).is_err() {
         return;
     }
 
     macro_rules! send_operation {
         ($operation:expr, $action:literal, $on_shutdown:block) => {
-            match block_on_openai_operation(&runtime, &shutdown, $operation, $action) {
+            match block_on_openai_operation(
+                &runtime,
+                &shutdown,
+                $operation,
+                $action,
+                OPENAI_NETWORK_OPERATION_TIMEOUT,
+            ) {
                 Ok(Some(())) => {}
                 Ok(None) => {
                     let _ = pending.reset(&events);
@@ -2129,6 +2305,10 @@ fn openai_worker(
             turn_has_audio = false;
             turn_samples_16k = 0;
             pre_roll.clear();
+            preview.reset();
+            for turn in &committed {
+                preview.retire(turn.item_id.clone());
+            }
             pending_commits.clear();
             committed.clear();
             completed.clear();
@@ -2136,9 +2316,11 @@ fn openai_worker(
             if std::mem::take(&mut in_speech) {
                 let _ = events.blocking_send(VoiceInputEvent::SpeakingChanged(false));
             }
-            send_operation!(client.clear(), "clear reset OpenAI transcription audio", {
-                break 'worker;
-            });
+            send_operation!(
+                client.clear(|id| preview.retire(id)),
+                "clear reset OpenAI transcription audio",
+                { break 'worker }
+            );
         }
 
         while let Ok(event) =
@@ -2173,6 +2355,22 @@ fn openai_worker(
                     return;
                 }
             };
+            match event {
+                OpenAiRealtimeTranscriptionEvent::Delta {
+                    ref item_id,
+                    ref delta,
+                } if live_deltas => {
+                    if !controls.is_muted()
+                        && (turn_has_audio || !pending_commits.is_empty() || !committed.is_empty())
+                    {
+                        preview.record(item_id.clone(), delta);
+                    }
+                }
+                OpenAiRealtimeTranscriptionEvent::Completed { ref item_id, .. } if live_deltas => {
+                    preview.retire(item_id.clone());
+                }
+                _ => {}
+            }
             record_openai_event(
                 event,
                 observed_epoch,
@@ -2188,6 +2386,14 @@ fn openai_worker(
                 None,
                 None,
             );
+            if live_deltas && !controls.is_muted() {
+                let item_id = committed.front().map(|turn| turn.item_id.as_str());
+                if item_id.is_some() || (turn_has_audio && pending_commits.is_empty()) {
+                    if let Some((id, text)) = preview.text(item_id) {
+                        pending.emit_interim(&events, text, id.to_owned());
+                    }
+                }
+            }
         }
         if openai_live_result_expired(&pending_commits, &committed, Instant::now()) {
             let _ = pending.reset(&events);
@@ -2360,6 +2566,31 @@ fn openai_worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn realtime_preview_is_provisional_and_rejects_late_deltas_after_reset() {
+        let mut preview = RealtimePreview::default();
+        preview.record("old".into(), "Hello");
+        preview.record("old".into(), " there");
+        assert_eq!(preview.text(None), Some(("old", "Hello there")));
+        preview.reset();
+        preview.record("old".into(), "late");
+        assert_eq!(preview.text(None), None);
+        preview.record("next".into(), "New");
+        assert_eq!(preview.text(None), Some(("next", "New")));
+    }
+
+    #[test]
+    fn realtime_preview_keeps_the_next_utterance_prefix_while_the_first_finishes() {
+        let mut preview = RealtimePreview::default();
+        preview.record("first".into(), "First");
+        preview.record("second".into(), "Second");
+        assert_eq!(preview.text(Some("first")), Some(("first", "First")));
+        preview.retire("first".into());
+        assert_eq!(preview.text(None), Some(("second", "Second")));
+        preview.record("second".into(), " words");
+        assert_eq!(preview.text(None), Some(("second", "Second words")));
+    }
 
     #[test]
     fn cue_auto_policy_uses_selected_speaker_route() {
@@ -2805,6 +3036,7 @@ mod tests {
                 .expect("coordinator event channel");
             match event {
                 VoiceInputEvent::Ready => observed.push("ready"),
+                VoiceInputEvent::TranscriptionOffer { .. } => panic!("unexpected offer"),
                 VoiceInputEvent::SpeakingChanged(true) => observed.push("speaking:true"),
                 VoiceInputEvent::SpeakingChanged(false) => observed.push("speaking:false"),
                 VoiceInputEvent::RecognitionPendingChanged(true) => observed.push("pending:true"),
@@ -3879,6 +4111,7 @@ mod tests {
             shutdown.as_ref(),
             std::future::pending::<Result<(), std::io::Error>>(),
             "stalled operation",
+            OPENAI_NETWORK_OPERATION_TIMEOUT,
         )
         .expect("shutdown is not an error");
 

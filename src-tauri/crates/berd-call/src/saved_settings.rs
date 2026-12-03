@@ -154,10 +154,32 @@ pub(crate) fn merge_arguments(saved: &[String], explicit: &[String]) -> Vec<Stri
 pub(crate) fn persistable_arguments(arguments: &[String]) -> Vec<String> {
     arguments
         .chunks_exact(2)
-        .filter(|pair| !matches!(pair[0].as_str(), "--stt-url" | "--tts-url" | "--stt-hint"))
+        .filter(|pair| {
+            !matches!(pair[0].as_str(), "--stt-url" | "--tts-url" | "--stt-hint")
+                && !(pair[0] == "--stt-backend" && pair[1] == "webrtc")
+        })
         .flatten()
         .cloned()
         .collect()
+}
+
+/// A host-negotiated WebRTC connection is an invocation override. Keep the
+/// saved recognizer and its model when persisting other settings from the call.
+pub(crate) fn persistable_call_arguments(arguments: &[String], saved: &[String]) -> Vec<String> {
+    let mut next = persistable_arguments(&arguments[1..]);
+    if crate::uses_webrtc_transcription(arguments) {
+        next.extend(
+            saved
+                .chunks_exact(2)
+                .filter(|pair| {
+                    matches!(pair[0].as_str(), "--stt-backend" | "--stt-model-dir")
+                        && pair[1] != "webrtc"
+                })
+                .flatten()
+                .cloned(),
+        );
+    }
+    next
 }
 
 pub(crate) fn without_tts(arguments: &[String]) -> Vec<String> {

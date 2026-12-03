@@ -28,7 +28,9 @@ impl OpenAiRealtimeTranscriptionConfig {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OpenAiRealtimeTranscriptionEvent {
+    Cleared,
     Committed { item_id: String },
+    Delta { item_id: String, delta: String },
     Completed { item_id: String, transcript: String },
 }
 
@@ -140,39 +142,8 @@ impl OpenAiRealtimeTranscriptionClient {
     ) -> Result<OpenAiRealtimeTranscriptionEvent, OpenAiRealtimeTranscriptionError> {
         loop {
             let value = self.next_json().await?;
-            match value.get("type").and_then(|value| value.as_str()) {
-                Some("input_audio_buffer.committed") => {
-                    if let Some(item_id) = value.get("item_id").and_then(|value| value.as_str()) {
-                        return Ok(OpenAiRealtimeTranscriptionEvent::Committed {
-                            item_id: item_id.to_string(),
-                        });
-                    }
-                }
-                Some("conversation.item.input_audio_transcription.completed") => {
-                    if let (Some(item_id), Some(transcript)) = (
-                        value.get("item_id").and_then(|value| value.as_str()),
-                        value.get("transcript").and_then(|value| value.as_str()),
-                    ) {
-                        return Ok(OpenAiRealtimeTranscriptionEvent::Completed {
-                            item_id: item_id.to_string(),
-                            transcript: transcript.trim().to_string(),
-                        });
-                    }
-                }
-                Some("conversation.item.input_audio_transcription.failed") => {
-                    if let Some(item_id) = value.get("item_id").and_then(|value| value.as_str()) {
-                        return Err(OpenAiRealtimeTranscriptionError::TranscriptionFailed {
-                            item_id: item_id.to_string(),
-                            message: provider_message(&value).to_string(),
-                        });
-                    }
-                }
-                Some("error") => {
-                    return Err(OpenAiRealtimeTranscriptionError::Provider(
-                        provider_message(&value).to_string(),
-                    ));
-                }
-                _ => {}
+            if let Some(event) = parse_transcription_event(&value) {
+                return event;
             }
         }
     }
@@ -204,6 +175,36 @@ impl OpenAiRealtimeTranscriptionClient {
 }
 
 type RealtimeJson = serde_json::Value;
+pub(crate) fn parse_transcription_event(
+    value: &serde_json::Value,
+) -> Option<Result<OpenAiRealtimeTranscriptionEvent, OpenAiRealtimeTranscriptionError>> {
+    use OpenAiRealtimeTranscriptionError as Error;
+    use OpenAiRealtimeTranscriptionEvent as Event;
+
+    let field = |key| value.get(key).and_then(serde_json::Value::as_str);
+    let item_id = || field("item_id").map(str::to_owned);
+    Some(match field("type")? {
+        "input_audio_buffer.cleared" => Ok(Event::Cleared),
+        "input_audio_buffer.committed" => Ok(Event::Committed {
+            item_id: item_id()?,
+        }),
+        "conversation.item.input_audio_transcription.delta" => Ok(Event::Delta {
+            item_id: item_id()?,
+            delta: field("delta")?.to_owned(),
+        }),
+        "conversation.item.input_audio_transcription.completed" => Ok(Event::Completed {
+            item_id: item_id()?,
+            transcript: field("transcript")?.trim().to_owned(),
+        }),
+        "conversation.item.input_audio_transcription.failed" => Err(Error::TranscriptionFailed {
+            item_id: item_id()?,
+            message: provider_message(value).to_owned(),
+        }),
+        "error" => Err(Error::Provider(provider_message(value).to_owned())),
+        _ => return None,
+    })
+}
+
 type RealtimeJsonResult = Result<RealtimeJson, OpenAiRealtimeTranscriptionError>;
 
 fn provider_message(value: &serde_json::Value) -> &str {

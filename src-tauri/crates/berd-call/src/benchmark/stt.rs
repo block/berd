@@ -563,7 +563,9 @@ fn observe_event(
                 tracker.speaking_ended = Some(now);
             }
         }
-        Some(VoiceInputEvent::InterimTranscript { .. }) => {}
+        Some(
+            VoiceInputEvent::InterimTranscript { .. } | VoiceInputEvent::TranscriptionOffer { .. },
+        ) => {}
         Some(VoiceInputEvent::RecognitionPendingChanged(active)) => {
             tracker.pending = active;
             if active {

@@ -1804,6 +1804,9 @@ pub async fn start_native_voice_conversation(
                 break;
             }
             match event {
+                berd_call::input::VoiceInputEvent::TranscriptionOffer { .. } => {
+                    log::warn!("Voice input emitted an offer without a signaling host");
+                }
                 berd_call::input::VoiceInputEvent::Ready => {
                     log::warn!("Voice input emitted duplicate readiness");
                 }
