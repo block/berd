@@ -21,19 +21,19 @@ jobs:
     timeout-minutes: 240
     steps:
       - name: Check out requested revision
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@v6.1.0
         with:
           persist-credentials: false
 
       - name: Install just on Windows
         if: runner.os == 'Windows'
-        uses: taiki-e/install-action@7f4eb899022d8fe70b20c4f3de697aa85c309026 # v2.85.11
+        uses: taiki-e/install-action@v2.85.11
         with:
           tool: just@1.48.0
 
       - name: Install pinned Node on Windows
         if: runner.os == 'Windows'
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        uses: actions/setup-node@v6.5.0
         with:
           node-version: 24.10.0
 
@@ -55,14 +55,14 @@ jobs:
 
       - name: Cache managed Goose Cargo target on Windows
         if: runner.os == 'Windows'
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache@v4.2.3
         with:
           path: ${{ env.GOOSE_DEV_CARGO_TARGET_DIR }}
           key: goose-cargo-${{ runner.os }}-rust-1.94.1-${{ hashFiles('goose-backend.lock.json') }}
 
       - name: Activate Hermit on macOS
         if: runner.os == 'macOS'
-        uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+        uses: cashapp/activate-hermit@v1.1.6
 
       - name: Build unsigned macOS DMG
         if: runner.os == 'macOS'
@@ -93,7 +93,7 @@ jobs:
           & "$env:GITHUB_WORKSPACE/scripts/windows/Collect-UnsignedWindowsInstaller.ps1"
 
       - name: Upload unsigned package
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@v7.0.1
         with:
           name: berd-unsigned-${{ runner.os }}
           path: |
