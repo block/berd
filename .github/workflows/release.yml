@@ -130,7 +130,7 @@ jobs:
           echo "linux_platform=${RELEASE_PLATFORMS[2]}" >> "$GITHUB_OUTPUT"
 
       - name: Activate Hermit
-        uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1
 
       - name: Verify release source and committed version
         env:
@@ -194,7 +194,7 @@ jobs:
         run: scripts/release/github/verify-release-ref.sh "$TAG"
 
       - name: Activate Hermit
-        uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1
 
       - name: Require updater public key
         run: |
@@ -426,7 +426,7 @@ jobs:
         run: scripts/release/github/verify-release-ref.sh "$TAG"
 
       - name: Activate Hermit
-        uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1
 
       - name: Install Linux Tauri packaging dependencies
         run: |
@@ -543,7 +543,7 @@ jobs:
         run: scripts/release/github/verify-release-ref.sh "$TAG"
 
       - name: Activate Hermit
-        uses: cashapp/activate-hermit@cea9af7913204a965fd488637a8d1811bba2e616 # v1
+        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1
 
       - name: Preflight environment approval record access
         env:
