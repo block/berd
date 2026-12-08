@@ -30,7 +30,7 @@ jobs:
           persist-credentials: false
 
       - name: Activate Hermit
-        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1
+        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -85,7 +85,7 @@ jobs:
           persist-credentials: false
 
       - name: Activate Hermit
-        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1
+        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
 
       - name: Restore Rust cache
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
@@ -161,7 +161,7 @@ jobs:
           persist-credentials: false
 
       - name: Activate Hermit
-        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1
+        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
@@ -198,7 +198,7 @@ jobs:
           persist-credentials: false
 
       - name: Activate Hermit
-        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1
+        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile

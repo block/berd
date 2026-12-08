@@ -62,7 +62,7 @@ jobs:
 
       - name: Activate Hermit on macOS
         if: runner.os == 'macOS'
-        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1
+        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
 
       - name: Build unsigned macOS DMG
         if: runner.os == 'macOS'
