@@ -62,7 +62,7 @@ jobs:
       staged_linux_assets_ready: ${{ steps.assets.outputs.linux_ready }}
     steps:
       - name: Check out requested immutable ref
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@v6.1.0
         with:
           ref: ${{ inputs.tag || github.ref }}
           fetch-depth: 0
@@ -130,7 +130,7 @@ jobs:
           echo "linux_platform=${RELEASE_PLATFORMS[2]}" >> "$GITHUB_OUTPUT"
 
       - name: Activate Hermit
-        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
+        uses: cashapp/activate-hermit@v1.1.6
 
       - name: Verify release source and committed version
         env:
@@ -184,7 +184,7 @@ jobs:
       BERD_UPDATER_PUBLIC_KEY: ${{ secrets.BERD_UPDATER_PUBLIC_KEY }}
     steps:
       - name: Check out verified source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@v6.1.0
         with:
           ref: ${{ needs.setup.outputs.source_sha }}
           fetch-depth: 0
@@ -194,7 +194,7 @@ jobs:
         run: scripts/release/github/verify-release-ref.sh "$TAG"
 
       - name: Activate Hermit
-        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
+        uses: cashapp/activate-hermit@v1.1.6
 
       - name: Require updater public key
         run: |
@@ -213,7 +213,7 @@ jobs:
 
       - name: Sign, notarize, and staple the app through OIDC
         id: codesign
-        uses: block/apple-codesign-action@b7b5d37c9a7c4b2e47ec8d095002efebd66ab8dd # v1.1.1
+        uses: block/apple-codesign-action@v1.1.1
         with:
           osx-codesign-role: ${{ secrets.OSX_CODESIGN_ROLE }}
           codesign-s3-bucket: ${{ secrets.CODESIGN_S3_BUCKET }}
@@ -246,7 +246,7 @@ jobs:
             "$CALL_ARCHIVE_NAME" "$CALL_ARCHIVE_NAME.sha256"
 
       - name: Attest staged macOS payload
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-path: ${{ runner.temp }}/release-assets/Berd_${{ env.VERSION }}_${{ env.PLATFORM }}.provenance.json
 
@@ -303,7 +303,7 @@ jobs:
       BERD_RELEASE_CHANNEL: disabled
     steps:
       - name: Check out verified source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@v6.1.0
         with:
           ref: ${{ needs.setup.outputs.source_sha }}
           fetch-depth: 0
@@ -314,12 +314,12 @@ jobs:
         run: scripts/release/github/verify-release-ref.sh "$TAG"
 
       - name: Install just
-        uses: taiki-e/install-action@7f4eb899022d8fe70b20c4f3de697aa85c309026 # v2.85.11
+        uses: taiki-e/install-action@v2.85.11
         with:
           tool: just@1.48.0
 
       - name: Install pinned Node
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        uses: actions/setup-node@v6.5.0
         with:
           node-version: 24.10.0
           package-manager-cache: false
@@ -377,7 +377,7 @@ jobs:
             "$ARCHIVE_NAME" "$ARCHIVE_NAME.sig" "$ARCHIVE_NAME.sha256"
 
       - name: Attest staged Windows payload
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-path: ${{ runner.temp }}/release-assets/Berd_${{ env.VERSION }}_${{ env.PLATFORM }}.provenance.json
 
@@ -416,7 +416,7 @@ jobs:
       BERD_TAURI_CARGO_TARGET_DIR: ${{ github.workspace }}/src-tauri/target
     steps:
       - name: Check out verified source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@v6.1.0
         with:
           ref: ${{ needs.setup.outputs.source_sha }}
           fetch-depth: 0
@@ -426,7 +426,7 @@ jobs:
         run: scripts/release/github/verify-release-ref.sh "$TAG"
 
       - name: Activate Hermit
-        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
+        uses: cashapp/activate-hermit@v1.1.6
 
       - name: Install Linux Tauri packaging dependencies
         run: |
@@ -490,7 +490,7 @@ jobs:
           echo "asset_dir=$asset_dir" >> "$GITHUB_ENV"
 
       - name: Attest staged Linux payload
-        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        uses: actions/attest-build-provenance@v4.2.2
         with:
           subject-path: ${{ runner.temp }}/release-assets/Berd_${{ env.VERSION }}_${{ env.PLATFORM }}.provenance.json
 
@@ -533,7 +533,7 @@ jobs:
       BERD_UPDATER_PUBLIC_KEY: ${{ secrets.BERD_UPDATER_PUBLIC_KEY }}
     steps:
       - name: Check out verified source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: actions/checkout@v6.1.0
         with:
           ref: ${{ needs.setup.outputs.source_sha }}
           fetch-depth: 0
@@ -543,7 +543,7 @@ jobs:
         run: scripts/release/github/verify-release-ref.sh "$TAG"
 
       - name: Activate Hermit
-        uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
+        uses: cashapp/activate-hermit@v1.1.6
 
       - name: Preflight environment approval record access
         env:
